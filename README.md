@@ -1,12 +1,13 @@
 # Go Workerpool File Processing
 
-A high-performance concurrent CSV importer for PostgreSQL, written in Go. Designed to bulk-insert millions of rows fast using a configurable worker pool.
+A high-performance concurrent CSV importer for PostgreSQL, written in Go. Designed to bulk-insert millions of rows fast using a worker-pool concurrency pattern with graceful shutdown support.
 
 ---
 
 ## Features
 
 - Concurrent insertion via a configurable worker pool
+- Graceful shutdown on `Ctrl+C` / `SIGTERM` — in-flight inserts finish, pending rows are drained cleanly
 - Auto-migration — creates the `domain` table if it doesn't exist
 - Environment-based configuration via `.env`
 - PostgreSQL-native placeholder syntax (`$1, $2, ...`)
@@ -175,10 +176,34 @@ go get github.com/joho/godotenv
 1. `.env` is loaded and validated into a `Config` struct
 2. A PostgreSQL connection pool is opened with the configured limits
 3. The `domain` table is created if it doesn't already exist
-4. The CSV file is opened and read line by line
-5. Each row is dispatched as a job to a buffered channel
-6. A pool of goroutine workers picks up jobs and inserts rows concurrently
-7. A `WaitGroup` ensures the program waits for all inserts to complete before exiting
+4. A `context.WithCancel` root context and OS signal listener are set up for shutdown handling
+5. The CSV file is opened and read line by line
+6. Each row is dispatched as a job to a channel via the worker-pool concurrency pattern
+7. A pool of goroutine workers picks up jobs and inserts rows concurrently using the shared context
+8. A `WaitGroup` ensures the program waits for all in-flight work to complete before exiting
+
+---
+
+## Graceful Shutdown
+
+The importer handles `Ctrl+C` (SIGINT) and `SIGTERM` (e.g. Docker/Kubernetes stop) without data corruption or hanging goroutines.
+
+When a signal is received:
+
+- The root `context` is cancelled and a shutdown message is logged
+- The CSV reader stops dispatching new rows immediately
+- Any row blocked on the `jobs` channel is released via a `select/ctx.Done()` arm and its `WaitGroup` counter is decremented
+- Active workers check `ctx.Err()` before each insert — already-started DB calls are also cancelled via `ExecContext(ctx, ...)`
+- Workers continue draining the `jobs` channel, calling `wg.Done()` for each remaining job without inserting, so the `WaitGroup` always reaches zero
+- The program exits cleanly and reports total elapsed time
+
+```
+^C
+=> received signal: interrupt, shutting down gracefully...
+=> stopping csv dispatch due to shutdown
+=> import interrupted before completion
+done in 4 seconds
+```
 
 ---
 
